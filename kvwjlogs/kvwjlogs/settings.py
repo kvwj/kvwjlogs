@@ -136,6 +136,8 @@ USE_TZ = True
 
 STATIC_URL = 'static/'
 MUSIC_LIBRARY_ROOT = os.getenv("MUSIC_LIBRARY_ROOT", "/mnt/songs")
+WEATHER_REPORT_ROOT = os.getenv("WEATHER_REPORT_ROOT", "/mnt/weather")
+NEWS_REPORT_ROOT = os.getenv("NEWS_REPORT_ROOT", "/mnt/news")
 #STATIC_ROOT = "/var/www/example.com/static/"
 
 # Default primary key field type

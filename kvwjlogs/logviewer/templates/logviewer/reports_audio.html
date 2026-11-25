@@ -1,0 +1,50 @@
+{% extends "logviewer/base.html" %}
+
+{% block title %}News and weather{% endblock %}
+
+{% block content %}
+<h1>News and weather</h1>
+<p>Listen to the latest files. Refresh this page to update the file timestamps and availability.</p>
+{% for group in groups %}
+<h2 class="h4 mt-4">{{ group.title }}</h2>
+{% for item in group.items %}
+<div class="report-player mb-3">
+    <h3 class="h6">{{ item.label }}</h3>
+    {% if item.modified %}<p class="small mb-1">Last modified: {{ item.modified|date:"Y-m-d H:i:s T" }}</p>{% endif %}
+    <button class="btn btn-sm btn-outline-primary" type="button"
+            data-audio-url="{% url 'reports-audio-file' item.key %}" onclick="playReport(this)">Listen</button>
+    <audio controls preload="none" hidden aria-label="{{ item.label }}"></audio>
+    <span class="text-danger" role="status">{{ item.error|default_if_none:"" }}</span>
+</div>
+{% endfor %}
+{% endfor %}
+<script>
+async function playReport(button) {
+    const player = button.closest(".report-player");
+    const audio = player.querySelector("audio");
+    const status = player.querySelector('[role="status"]');
+    status.textContent = "";
+    button.disabled = true;
+    audio.pause();
+    try {
+        const response = await fetch(button.dataset.audioUrl, {method: "HEAD", cache: "no-store"});
+        if (!response.ok) {
+            throw new Error(response.status === 404
+                ? "File or mount not found."
+                : "File unavailable; check the mount and permissions.");
+        }
+        document.querySelectorAll("audio").forEach(other => {
+            if (other !== audio) other.pause();
+        });
+        audio.onerror = () => { status.textContent = "Could not load the report audio."; };
+        audio.src = button.dataset.audioUrl + "?t=" + Date.now();
+        audio.hidden = false;
+        await audio.play();
+    } catch (error) {
+        status.textContent = error.message || "Could not play the report.";
+    } finally {
+        button.disabled = false;
+    }
+}
+</script>
+{% endblock %}

@@ -40,6 +40,8 @@ announcement audio and setting the text shown by the RDS encoder.
 - **Utilities > 80s category overlap**: scan the music share and display or
   download a CSV of songs present in both 80s and regular category folders.
   This is read-only: it does not insert catalog records or remove files.
+- **Utilities > News and weather**: listen to the latest FSN bulletin and world
+  news files and the three morning and three evening weather recordings.
 
 Announcement text variants are:
 
@@ -87,8 +89,9 @@ overrides are stored in PostgreSQL so they do not depend on Redis persistence.
 
 The application expects the existing PostgreSQL tables `playback`, `tracks`,
 `artists`, `categories`, `years`, and `log`. These tables were created outside
-Django and their models are marked `managed = False`; Django migrations do not
-create, alter, or delete them.
+Django and their models are marked `managed = False`; Django does not create or
+delete them. Migration 0013 explicitly adds two pronunciation columns to the
+existing `tracks` table without changing its unmanaged status.
 
 The `RdsDisplayState`, `AnnouncementVoice`, `UtilitySettings`, and
 `PlaybackCategory` models are
@@ -129,6 +132,30 @@ with the current track category. Earlier entries without a captured category
 use the last known category and are explicitly marked **inferred**; their
 original categories cannot be recovered from the catalog alone. The importer
 freezes that inferred value before moving the track to another category.
+Migration 0013 adds nullable `title_pronunciation` and `artist_pronunciation`
+columns to the existing `tracks` table. Back up the database and apply it before
+deploying the updated web app and Celery worker. The table must already exist;
+do not add the columns manually before applying this migration. Reversing
+0013 drops both columns and their saved values.
+
+On the track edit page, enter an optional plain-language phonetic spelling of
+the full spoken title or artist name. The artist override applies only to that
+track. Blank fields use the existing display names. These values are used for
+voice previews and future announcement generation, not RDS, catalog names, or
+existing recordings. Save the changes and regenerate the desired announcements
+to hear them. Voice pronunciation can still vary by provider and voice.
+
+## News and weather audio
+
+Make `/mnt/news` and `/mnt/weather` available read-only to the web application
+container, with permissions allowing the web server to read them. Alternatively,
+set `NEWS_REPORT_ROOT` and `WEATHER_REPORT_ROOT` to their paths inside the
+container. `start-server.sh` mounts the configured SMB `FSNNews` and `weather`
+shares at these paths. Only the two FSN files in the news root and the three numbered
+MP3 files in each weather root's `morning` and `evening` folders are served.
+The page shows file modification times and missing files; refresh it to update
+that information. Each Listen request opens the current file, and seeking is
+supported. On startup the page is available even when mounts are missing.
 
 ## 80s category overlap report
 
@@ -199,6 +226,7 @@ The Django settings read these environment variables:
 | `DATABASE_PORT` | PostgreSQL port (defaults to `5432`) |
 | `DJANGO_SECRET_KEY` | Django secret key |
 | `MUSIC_LIBRARY_ROOT` | Read-only music share for the overlap report (defaults to `/mnt/songs`) |
+| `NEWS_REPORT_ROOT`, `WEATHER_REPORT_ROOT` | Read-only news and weather directories (default to `/mnt/news` and `/mnt/weather`) |
 
 Other runtime configuration:
 
@@ -379,8 +407,10 @@ python3 kvwjlogs/manage.py check
 Run the application tests:
 
 ```bash
-python3 kvwjlogs/manage.py test logviewer
+cd kvwjlogs
+python3 manage.py test logviewer --settings=kvwjlogs.test_settings
 ```
 
-The tests need a reachable database using the configured settings, or a test
-settings module that provides an isolated database.
+The isolated SQLite test settings disable migrations because the unmanaged
+catalog tables are created by the tests rather than by Django. Test migration
+0013 separately against a database containing the existing catalog schema.

@@ -84,6 +84,12 @@ def speech_title(title, provider, voice):
     return title
 
 
+def spoken_names(track, artist_name, provider, voice):
+    title = track.title_pronunciation or speech_title(track.display_name, provider, voice)
+    artist = track.artist_pronunciation or artist_name
+    return title, artist
+
+
 def synthesize_audio(text, speech_file_path, provider="openai", voice="nova"):
     validate_speech_options(provider, voice, allow_legacy=True)
 

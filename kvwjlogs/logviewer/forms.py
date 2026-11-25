@@ -10,10 +10,18 @@ from .audio import (
 
 class TrackDisplayForm(forms.ModelForm):
     track_name = forms.CharField(disabled=True)  # read-only
+    title_pronunciation = forms.CharField(
+        required=False, label="Spoken title",
+        help_text="Optional phonetic spelling of the full title, used only for speech.",
+    )
+    artist_pronunciation = forms.CharField(
+        required=False, label="Spoken artist",
+        help_text="Optional phonetic spelling of the full artist name for this track only.",
+    )
 
     class Meta:
         model = Track
-        fields = ["track_display_name", "track_name"]
+        fields = ["track_display_name", "track_name", "title_pronunciation", "artist_pronunciation"]
         widgets = {
             "track_name": TextInput(attrs={"disabled": True}),
         }

@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 import csv
 import logging
 import os
+from pathlib import Path
 import re
 import stat
 from kombu.exceptions import KombuError
@@ -30,7 +31,7 @@ from .forms import (
 from .tables import PlaybackTable, TracksTable, ArtistsTable, LogTable
 from .audio import (
     EIGHTIES_SHOW_PROVIDER, EIGHTIES_SHOW_VOICE, announcement_path, regenerate_audio,
-    speech_title, SPEECH_PROVIDERS, SPEECH_VOICES,
+    spoken_names, SPEECH_PROVIDERS, SPEECH_VOICES,
     SPEECH_VOICE_GENDERS, LEGACY_MICROSOFT_VOICES, validate_speech_options,
 )
 from .tasks import (
@@ -52,6 +53,7 @@ from django.views.decorators.cache import never_cache
 from django.db import models
 from django.db.models import Value
 from django.db.models.functions import Coalesce, NullIf
+from django.utils import timezone
 
 from django_filters import FilterSet
 
@@ -75,7 +77,7 @@ class AudioRange:
             raise StopIteration
         chunk = self.audio.read(min(65536, self.remaining))
         if not chunk:
-            raise OSError("The music file ended before the requested range.")
+            raise OSError("The audio file ended before the requested range.")
         self.remaining -= len(chunk)
         return chunk
 
@@ -103,6 +105,10 @@ def track_audio(request, pk):
         logging.getLogger(__name__).exception("Could not read music for track %s.", pk)
         return JsonResponse({"error": "Could not read the music library. Check the mount and permissions."}, status=503)
 
+    return stream_mp3(request, audio, f"track {pk}", "Could not stream the music file.")
+
+
+def stream_mp3(request, audio, description, error_message="Could not stream the audio file."):
     try:
         size = os.fstat(audio.fileno()).st_size
         start, end = 0, size - 1
@@ -139,8 +145,77 @@ def track_audio(request, pk):
         return response
     except (OSError, ValueError):
         audio.close()
-        logging.getLogger(__name__).exception("Could not stream music for track %s.", pk)
-        return JsonResponse({"error": "Could not stream the music file."}, status=503)
+        logging.getLogger(__name__).exception("Could not stream audio for %s.", description)
+        return JsonResponse({"error": error_message}, status=503)
+
+
+REPORT_AUDIO = (
+    ("news", "News", (
+        ("bulletin", "FSN Bulletin", "FSNBulletin~0.mp3"),
+        ("world-news", "FSN World News", "FSNWorldNews~0.mp3"),
+    )),
+    ("weather", "Morning weather", (
+        ("morning-1", "Morning weather 1", "morning/am weather 1~0.mp3"),
+        ("morning-2", "Morning weather 2", "morning/am weather 2~0.mp3"),
+        ("morning-3", "Morning weather 3", "morning/am weather 3~0.mp3"),
+    )),
+    ("weather", "Evening weather", (
+        ("evening-1", "Evening weather 1", "evening/pm weather 1~0.mp3"),
+        ("evening-2", "Evening weather 2", "evening/pm weather 2~0.mp3"),
+        ("evening-3", "Evening weather 3", "evening/pm weather 3~0.mp3"),
+    )),
+)
+
+
+def report_audio_path(root, relative):
+    root = Path(root).resolve(strict=True)
+    path = (root / relative).resolve(strict=True)
+    if not path.is_relative_to(root) or not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError("Report audio is not a regular file inside its configured root.")
+    return path
+
+
+@require_GET
+@never_cache
+def reports_audio_page(request):
+    groups = []
+    for kind, title, files in REPORT_AUDIO:
+        root = django_settings.NEWS_REPORT_ROOT if kind == "news" else django_settings.WEATHER_REPORT_ROOT
+        items = []
+        for key, label, relative in files:
+            try:
+                path = report_audio_path(root, relative)
+                modified = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.get_current_timezone())
+                error = None
+            except FileNotFoundError:
+                modified = None
+                error = "File or mount not found."
+            except (OSError, ValueError):
+                logging.getLogger(__name__).exception("Could not inspect report audio %s.", key)
+                modified = None
+                error = "File unavailable; check the mount and permissions."
+            items.append({"key": key, "label": label, "modified": modified, "error": error})
+        groups.append({"title": title, "items": items})
+    return render(request, "logviewer/reports_audio.html", {"groups": groups})
+
+
+@require_http_methods(["GET", "HEAD"])
+@never_cache
+def reports_audio_file(request, key):
+    for kind, _, files in REPORT_AUDIO:
+        for file_key, _, relative in files:
+            if key == file_key:
+                root = django_settings.NEWS_REPORT_ROOT if kind == "news" else django_settings.WEATHER_REPORT_ROOT
+                try:
+                    audio = report_audio_path(root, relative).open("rb")
+                except FileNotFoundError:
+                    logging.getLogger(__name__).warning("Report audio file or mount missing: %s.", key)
+                    return JsonResponse({"error": "Report file or mount not found."}, status=404)
+                except (OSError, ValueError):
+                    logging.getLogger(__name__).exception("Could not read report audio %s.", key)
+                    return JsonResponse({"error": "Report file unavailable; check the mount and permissions."}, status=503)
+                return stream_mp3(request, audio, f"report {key}")
+    return JsonResponse({"error": "Unknown report."}, status=404)
 
 
 @require_http_methods(["GET", "POST"])
@@ -766,14 +841,14 @@ def track_and_artist_edit(request, pk):
             validate_speech_options(
                 settings.track_speech_provider, settings.track_speech_voice, gender="female",
             )
-            title = speech_title(
-                track.display_name, settings.track_speech_provider, settings.track_speech_voice,
+            title, spoken_artist = spoken_names(
+                track, artist.display_name, settings.track_speech_provider, settings.track_speech_voice,
             )
             if regenerate1_clicked:
-                text = artist.display_name + ' with ' + title + ' on J-95!'
+                text = spoken_artist + ' with ' + title + ' on J-95!'
                 num = 1
             else:
-                text = title + ", that's " + artist.display_name + ' on K-V-W-J!'
+                text = title + ", that's " + spoken_artist + ' on K-V-W-J!'
                 num = 2
             regenerate_audio(
                 text, track.id, num,
@@ -836,10 +911,11 @@ def artist_edit(request, pk):
     if request.method == "POST":
         if regenerate_all_clicked:
             for track in tracks_list:
-                text = artist.display_name + ' with ' + track.display_name + ' on J-95!'
+                title, spoken_artist = spoken_names(track, artist.display_name, "openai", "nova")
+                text = spoken_artist + ' with ' + title + ' on J-95!'
                 num = 1
                 regenerate_audio(text, track.id, num)
-                text = track.display_name + ", that's "  + artist.display_name + ' on K-V-W-J!'
+                text = title + ", that's "  + spoken_artist + ' on K-V-W-J!'
                 num = 2
                 regenerate_audio(text, track.id, num)
             return redirect(request.path_info)

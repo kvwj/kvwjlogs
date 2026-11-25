@@ -43,6 +43,8 @@ class Artist(models.Model):
 class Track(models.Model):
     track_name = models.TextField(blank=True, null=True)
     track_display_name = models.TextField(blank=True, null=True)
+    title_pronunciation = models.TextField(blank=True, null=True)
+    artist_pronunciation = models.TextField(blank=True, null=True)
     filename = models.TextField(blank=True, null=True)
     artistid = models.ForeignKey(Artist, on_delete=models.DO_NOTHING, db_column='artistid', blank=True, null=True)
     categoryid = models.ForeignKey(Category, on_delete=models.DO_NOTHING, db_column='categoryid')

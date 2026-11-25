@@ -9,7 +9,7 @@ from django.db.models import Q
 from .models import Artist, Track, Category
 from .audio import (
     EIGHTIES_SHOW_PROVIDER, EIGHTIES_SHOW_VOICE, regenerate_audio, announcement_path,
-    speech_title, synthesize_audio, validate_speech_options,
+    spoken_names, synthesize_audio, validate_speech_options,
 )
 
 
@@ -58,8 +58,8 @@ def generate_voice_preview(provider, voice, track_id=None):
             raise ValueError("No tracks with a title and artist are available for voice previews.")
         raise ValueError("The selected preview track is no longer available. Choose another track.")
     artist = track.artistid.display_name
-    title = speech_title(track.display_name, provider, voice)
-    text = f"{artist} with {title} on J-95!"
+    title, spoken_artist = spoken_names(track, artist, provider, voice)
+    text = f"{spoken_artist} with {title} on J-95!"
     with TemporaryDirectory() as folder:
         path = Path(folder) / "preview.mp3"
         synthesize_audio(text, path, provider, voice)
@@ -98,10 +98,10 @@ def generate_category_audio(
 
     for track in tracks.iterator():
         title = track.display_name
-        spoken_title = speech_title(title, provider, voice)
         artist = track.artistid.display_name if track.artistid else ""
+        spoken_title, spoken_artist = spoken_names(track, artist, provider, voice)
         year = track.yearid.year if track.yearid else None
-        texts = announcement_texts(artist, spoken_title, year)
+        texts = announcement_texts(spoken_artist, spoken_title, year)
         progress["current_track"] = " - ".join(
             part for part in (title, artist, str(year) if year is not None else "") if part
         )
@@ -161,7 +161,8 @@ def regenerate_artist_audio(
         track_id = track.pk
         track_name = track.display_name
         year = track.yearid.year if track.yearid else None
-        texts = announcement_texts(artist.display_name, speech_title(track_name, provider, voice), year)
+        title, spoken_artist = spoken_names(track, artist.display_name, provider, voice)
+        texts = announcement_texts(spoken_artist, title, year)
 
         track_statuses[str(track_id)] = {
             "name": track_name,
@@ -236,11 +237,11 @@ def regenerate_single_audio(self, track_id, num, provider="openai", voice="nova"
     track = Track.objects.select_related("artistid", "yearid").get(pk=track_id)
 
     track_name = track.display_name
-    spoken_title = speech_title(track_name, provider, voice)
     artist_name = track.artistid.display_name if track.artistid else ""
+    spoken_title, spoken_artist = spoken_names(track, artist_name, provider, voice)
     year = track.yearid.year if track.yearid else None
 
-    texts = announcement_texts(artist_name, spoken_title, year)
+    texts = announcement_texts(spoken_artist, spoken_title, year)
     variety = (num - 1) % 4 + 1
     if variety in (3, 4) and year is None:
         raise ValueError(

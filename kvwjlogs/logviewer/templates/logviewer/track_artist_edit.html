@@ -70,6 +70,22 @@
               </div>
             </div>
 
+            <div class="row mt-3">
+              <div class="col-sm-6">
+                <label for="{{ track_form.title_pronunciation.id_for_label }}">{{ track_form.title_pronunciation.label }}</label>
+                {{ track_form.title_pronunciation|add_class:"form-control" }}
+                <small class="text-muted">{{ track_form.title_pronunciation.help_text }}</small>
+                {{ track_form.title_pronunciation.errors }}
+              </div>
+              <div class="col-sm-6">
+                <label for="{{ track_form.artist_pronunciation.id_for_label }}">{{ track_form.artist_pronunciation.label }}</label>
+                {{ track_form.artist_pronunciation|add_class:"form-control" }}
+                <small class="text-muted">{{ track_form.artist_pronunciation.help_text }}</small>
+                {{ track_form.artist_pronunciation.errors }}
+              </div>
+            </div>
+            <p class="text-muted mt-2">These do not change RDS or display names. Save, then regenerate announcements to hear changes.</p>
+
             <div class="form-group" style="margin-top: 15px;">
               <button type="submit" class="btn btn-primary btn-sm">Save</button>
               <a href="{{ request.GET.next|default:request.path }}" class="btn btn-default btn-sm">Cancel</a>

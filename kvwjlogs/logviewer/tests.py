@@ -5,6 +5,7 @@ from importlib import import_module
 from io import StringIO
 import os
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
@@ -33,6 +34,11 @@ from django.core.management.base import CommandError
 from django.db import DatabaseError
 from django.apps import apps
 from django.db import connection
+
+
+class TrackStub(SimpleNamespace):
+    title_pronunciation = None
+    artist_pronunciation = None
 
 
 class MusicOverlapTests(SimpleTestCase):
@@ -259,6 +265,84 @@ class MusicOverlapTests(SimpleTestCase):
         }, expected)
 
 
+class ReportsAudioTests(SimpleTestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.news = root / "news"
+        self.weather = root / "weather"
+        self.news.mkdir()
+        (self.weather / "morning").mkdir(parents=True)
+        (self.weather / "evening").mkdir()
+        self.files = {
+            "bulletin": self.news / "FSNBulletin~0.mp3",
+            "world-news": self.news / "FSNWorldNews~0.mp3",
+            "morning-1": self.weather / "morning" / "am weather 1~0.mp3",
+            "morning-2": self.weather / "morning" / "am weather 2~0.mp3",
+            "morning-3": self.weather / "morning" / "am weather 3~0.mp3",
+            "evening-1": self.weather / "evening" / "pm weather 1~0.mp3",
+            "evening-2": self.weather / "evening" / "pm weather 2~0.mp3",
+            "evening-3": self.weather / "evening" / "pm weather 3~0.mp3",
+        }
+        for key, path in self.files.items():
+            path.write_bytes(key.encode())
+        settings = self.settings(NEWS_REPORT_ROOT=str(self.news), WEATHER_REPORT_ROOT=str(self.weather))
+        settings.enable()
+        self.addCleanup(settings.disable)
+
+    def test_page_lists_reports_and_streams_each_exact_file(self):
+        response = self.client.get(reverse("reports-audio"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "FSN Bulletin")
+        self.assertContains(response, "Morning weather")
+        self.assertContains(response, "Evening weather")
+        for key in self.files:
+            url = reverse("reports-audio-file", args=[key])
+            self.assertContains(response, url)
+            audio = self.client.get(url)
+            self.addCleanup(audio.close)
+            self.assertEqual(audio.status_code, 200)
+            self.assertEqual(audio["Content-Type"], "audio/mpeg")
+            self.assertIn("no-store", audio["Cache-Control"])
+            self.assertEqual(b"".join(audio.streaming_content), key.encode())
+
+    def test_new_file_is_served_and_supports_seeking(self):
+        url = reverse("reports-audio-file", args=["morning-1"])
+        self.files["morning-1"].write_bytes(b"0123456789")
+        response = self.client.get(url, HTTP_RANGE="bytes=2-5")
+        self.addCleanup(response.close)
+        self.assertEqual(response.status_code, 206)
+        self.assertEqual(response["Content-Range"], "bytes 2-5/10")
+        self.assertEqual(b"".join(response.streaming_content), b"2345")
+        self.files["morning-1"].write_bytes(b"new")
+        response = self.client.get(url)
+        self.addCleanup(response.close)
+        self.assertEqual(b"".join(response.streaming_content), b"new")
+        self.assertEqual(self.client.head(url)["Content-Length"], "3")
+
+    def test_missing_and_unapproved_files_are_not_served(self):
+        self.files["bulletin"].unlink()
+        page = self.client.get(reverse("reports-audio"))
+        self.assertContains(page, "File or mount not found.")
+        with self.assertLogs("logviewer.views", level="WARNING"):
+            self.assertEqual(self.client.get(reverse("reports-audio-file", args=["bulletin"])).status_code, 404)
+        self.assertEqual(self.client.get(reverse("reports-audio-file", args=["other"])).status_code, 404)
+        outside = self.weather.parent / "outside.mp3"
+        outside.write_bytes(b"outside")
+        self.files["bulletin"].symlink_to(outside)
+        with self.assertLogs("logviewer.views", level="ERROR"):
+            self.assertEqual(self.client.get(reverse("reports-audio-file", args=["bulletin"])).status_code, 503)
+
+    def test_unreadable_report_is_reported(self):
+        with patch("logviewer.views.report_audio_path", side_effect=PermissionError), self.assertLogs(
+            "logviewer.views", level="ERROR",
+        ):
+            response = self.client.get(reverse("reports-audio-file", args=["bulletin"]))
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("permissions", response.json()["error"])
+
+
 class TrackAudioTests(SimpleTestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -375,6 +459,28 @@ class PlaybackCategoryTests(SimpleTestCase):
         self.assertEqual(table.render_category(record), "Original category (inferred)")
 
 
+class PronunciationMigrationTests(SimpleTestCase):
+    def test_existing_tracks_survive_migration_and_reverse(self):
+        migration = import_module("logviewer.migrations.0013_track_pronunciation").Migration
+        database = sqlite3.connect(":memory:")
+        self.addCleanup(database.close)
+        database.execute("CREATE TABLE tracks (id INTEGER PRIMARY KEY, track_name TEXT)")
+        database.execute("INSERT INTO tracks (id, track_name) VALUES (1, 'Original')")
+        schema_editor = SimpleNamespace(
+            connection=SimpleNamespace(alias="default", ops=SimpleNamespace(prepare_sql_script=lambda sql: [sql])),
+            execute=lambda sql, params=None: database.execute(sql, params or ()),
+        )
+        for operation in migration.operations:
+            operation.database_forwards("logviewer", schema_editor, None, None)
+        self.assertEqual(database.execute(
+            "SELECT track_name, title_pronunciation, artist_pronunciation FROM tracks",
+        ).fetchone(), ("Original", None, None))
+        database.execute("UPDATE tracks SET title_pronunciation = 'Spoken'")
+        for operation in reversed(migration.operations):
+            operation.database_backwards("logviewer", schema_editor, None, None)
+        self.assertEqual(database.execute("SELECT id, track_name FROM tracks").fetchone(), (1, "Original"))
+
+
 class PlaybackCategoryQueryTests(TransactionTestCase):
     @classmethod
     def setUpClass(cls):
@@ -420,6 +526,23 @@ class PlaybackCategoryQueryTests(TransactionTestCase):
             list(PlaybackFilter({"category": "New"}, queryset=queryset).qs.values_list("pk", flat=True)),
             [legacy.pk],
         )
+
+    def test_pronunciations_save_on_track_without_changing_display_names(self):
+        category = Category.objects.create(category="Night")
+        artist = Artist.objects.create(artist_name="Greg Kihn", artist_display_name="Greg Kihn")
+        track = Track.objects.create(track_name="Title", track_display_name="Display Title", artistid=artist, categoryid=category)
+        other = Track.objects.create(track_name="Other", artistid=artist, categoryid=category)
+        response = self.client.post(reverse("track-artist-edit", args=[track.pk]), {
+            "track_display_name": "Display Title", "title_pronunciation": "Spoken Title",
+            "artist_pronunciation": "Greg Kin",
+        })
+        self.assertEqual(response.status_code, 302)
+        track.refresh_from_db()
+        other.refresh_from_db()
+        artist.refresh_from_db()
+        self.assertEqual((track.title_pronunciation, track.artist_pronunciation), ("Spoken Title", "Greg Kin"))
+        self.assertEqual((track.display_name, artist.display_name), ("Display Title", "Greg Kihn"))
+        self.assertIsNone(other.artist_pronunciation)
 
 
 class RdsOverrideTests(TestCase):
@@ -513,6 +636,10 @@ class RdsOverrideTests(TestCase):
 
 
 class UtilitySettingsTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        UtilitySettings.objects.get_or_create(pk=1)
+
     def test_shift_times_are_saved_independently_of_voice_settings(self):
         settings = UtilitySettings.objects.get(pk=1)
         self.assertEqual((settings.eighties_show_start, settings.eighties_show_end), (time(21), time(0)))
@@ -695,7 +822,7 @@ class UtilitySettingsTests(TestCase):
         UtilitySettings.objects.update_or_create(
             pk=1, defaults={"track_speech_provider": "microsoft", "track_speech_voice": "emma_dragon_hd"},
         )
-        get_track.return_value = SimpleNamespace(
+        get_track.return_value = TrackStub(
             pk=42, id=42, display_name="London Is Behind Me",
             artistid=SimpleNamespace(display_name="The Moody Blues"),
         )
@@ -837,7 +964,7 @@ class CategoryAudioTests(SimpleTestCase):
         self.path = self.path_patch.start()
         self.path.return_value.is_file.return_value = False
         self.addCleanup(self.path_patch.stop)
-        self.track = SimpleNamespace(
+        self.track = TrackStub(
             pk=12,
             display_name="Title",
             artistid=SimpleNamespace(display_name="Artist"),
@@ -845,6 +972,16 @@ class CategoryAudioTests(SimpleTestCase):
         )
         self.queryset.count.return_value = 1
         self.queryset.iterator.side_effect = lambda: iter([self.track])
+
+    def test_category_generation_uses_pronunciation_overrides(self):
+        self.track.title_pronunciation = "Spoken Title"
+        self.track.artist_pronunciation = "Spoken Artist"
+        result = generate_category_audio.run(5, [1, 3], "regenerate")
+        self.assertEqual(self.audio.call_args_list, [
+            call("Spoken Artist with Spoken Title on J-95!", 12, 1, provider="openai", voice="nova"),
+            call("1966 music from Spoken Artist on K-V-W-J!", 12, 3, provider="openai", voice="nova"),
+        ])
+        self.assertEqual(result["current_track"], "Title - Artist - 1966")
 
     def test_selected_variants_use_script_text_and_skip_existing_files(self):
         self.path.side_effect = lambda track, num: SimpleNamespace(
@@ -1291,10 +1428,22 @@ class AnnouncementVoiceTests(TestCase):
 
 class VoicePreviewTests(SimpleTestCase):
     @patch("logviewer.tasks.synthesize_audio")
+    @patch("logviewer.tasks.preview_tracks")
+    def test_preview_speaks_overrides_but_reports_display_names(self, tracks, synthesize):
+        tracks.return_value.filter.return_value.first.return_value = TrackStub(
+            display_name="Display Title", artistid=SimpleNamespace(display_name="Display Artist"),
+            title_pronunciation="Spoken Title", artist_pronunciation="Spoken Artist",
+        )
+        synthesize.side_effect = lambda text, path, provider, voice: path.write_bytes(b"preview")
+        result = generate_voice_preview.run("openai", "nova", track_id=42)
+        self.assertEqual(synthesize.call_args.args[0], "Spoken Artist with Spoken Title on J-95!")
+        self.assertEqual((result["track_title"], result["track_artist"]), ("Display Title", "Display Artist"))
+
+    @patch("logviewer.tasks.synthesize_audio")
     @patch("logviewer.tasks.Track.objects")
     def test_preview_uses_selected_random_track_and_voice_without_saving_announcement(self, tracks, synthesize):
         query = tracks.select_related.return_value.filter.return_value.order_by.return_value
-        query.first.return_value = SimpleNamespace(
+        query.first.return_value = TrackStub(
             display_name="London Is Behind Me",
             artistid=SimpleNamespace(display_name="The Moody Blues"),
         )
@@ -1328,8 +1477,8 @@ class VoicePreviewTests(SimpleTestCase):
     def test_each_preview_selects_a_track_and_reports_its_original_names(self, tracks, synthesize):
         query = tracks.select_related.return_value.filter.return_value.order_by.return_value
         query.first.side_effect = [
-            SimpleNamespace(display_name="First Song", artistid=SimpleNamespace(display_name="First Artist")),
-            SimpleNamespace(display_name="Second Song", artistid=SimpleNamespace(display_name="Second Artist")),
+            TrackStub(display_name="First Song", artistid=SimpleNamespace(display_name="First Artist")),
+            TrackStub(display_name="Second Song", artistid=SimpleNamespace(display_name="Second Artist")),
         ]
         synthesize.side_effect = lambda text, path, provider, voice: path.write_bytes(b"preview")
         results = [generate_voice_preview.run("openai", "nova") for _ in range(2)]
@@ -1350,7 +1499,7 @@ class VoicePreviewTests(SimpleTestCase):
     @patch("logviewer.tasks.synthesize_audio")
     @patch("logviewer.tasks.preview_tracks")
     def test_preview_uses_selected_track_and_supports_comparing_voices(self, tracks, synthesize):
-        track = SimpleNamespace(
+        track = TrackStub(
             display_name="Chosen Song", artistid=SimpleNamespace(display_name="Chosen Artist"),
         )
         tracks.return_value.filter.return_value.first.return_value = track
@@ -1536,6 +1685,8 @@ class TrackAnnouncementStatusTests(SimpleTestCase):
         from .views import track_and_artist_edit
 
         response = track_and_artist_edit(RequestFactory().get("/"), 42)
+        self.assertContains(response, 'name="title_pronunciation"')
+        self.assertContains(response, 'name="artist_pronunciation"')
         self.assertContains(response, "File exists: Microsoft Speech Service / Echo Turbo (male)")
         self.assertContains(
             response, '<span class="audio-file-info text-muted">File missing</span>', count=13,
@@ -1670,11 +1821,29 @@ class ArtistGenerationModeTests(SimpleTestCase):
     @patch.object(regenerate_artist_audio, "update_state")
     @patch("logviewer.tasks.Artist.objects.get")
     @patch("logviewer.tasks.Track.objects")
+    @patch("logviewer.tasks.regenerate_audio")
+    def test_artist_generation_uses_each_tracks_pronunciation(self, generate, tracks, get_artist, update):
+        get_artist.return_value = SimpleNamespace(display_name="Artist")
+        tracks.filter.return_value.select_related.return_value = [
+            TrackStub(pk=42, display_name="Title", yearid=None,
+                      title_pronunciation="Spoken Title", artist_pronunciation="Spoken Artist"),
+            TrackStub(pk=43, display_name="Other", yearid=None),
+        ]
+        result = regenerate_artist_audio.run(7, variants=[1])
+        self.assertEqual(generate.call_args_list, [
+            call("Spoken Artist with Spoken Title on J-95!", 42, 1, provider="openai", voice="nova"),
+            call("Artist with Other on J-95!", 43, 1, provider="openai", voice="nova"),
+        ])
+        self.assertEqual(result["tracks"]["42"]["name"], "Title")
+
+    @patch.object(regenerate_artist_audio, "update_state")
+    @patch("logviewer.tasks.Artist.objects.get")
+    @patch("logviewer.tasks.Track.objects")
     def test_modes_preserve_or_replace_existing_files_for_each_set(self, tracks, get_artist, update):
         get_artist.return_value = SimpleNamespace(display_name="Artist")
         tracks.filter.return_value.select_related.return_value = [
-            SimpleNamespace(pk=42, display_name="Title", yearid=SimpleNamespace(year=1985)),
-            SimpleNamespace(pk=43, display_name="No year", yearid=None),
+            TrackStub(pk=42, display_name="Title", yearid=SimpleNamespace(year=1985)),
+            TrackStub(pk=43, display_name="No year", yearid=None),
         ]
         for offset, voice in (
             (0, "nova_dragon_hd"), (4, "andrew_dragon_hd"),
@@ -1725,7 +1894,7 @@ class ArtistGenerationModeTests(SimpleTestCase):
 
 class SingleAnnouncementAudioTests(SimpleTestCase):
     def setUp(self):
-        self.track = SimpleNamespace(
+        self.track = TrackStub(
             pk=42,
             display_name="Title",
             artistid=SimpleNamespace(display_name="Artist"),
@@ -1761,6 +1930,27 @@ class SingleAnnouncementAudioTests(SimpleTestCase):
                     call(expected_text, 42, num, provider="openai", voice="nova"),
                 )
                 self.generate_audio.reset_mock()
+
+    def test_pronunciation_overrides_apply_to_title_and_artist_variants(self):
+        self.track.title_pronunciation = "Spoken Title"
+        self.track.artist_pronunciation = "Spoken Artist"
+        for num, text in (
+            (1, "Spoken Artist with Spoken Title on J-95!"),
+            (2, "Spoken Title, that's Spoken Artist on K-V-W-J!"),
+            (3, "1966 music from Spoken Artist on K-V-W-J!"),
+            (4, "That was Spoken Title from 1966 on J-95!"),
+        ):
+            result = regenerate_single_audio.run(42, num)
+            self.generate_audio.assert_called_with(text, 42, num, provider="openai", voice="nova")
+            self.assertEqual(result["track_name"], "Title")
+        regenerate_single_audio.run(42, 1, provider="microsoft", voice="onyx")
+        self.generate_audio.assert_called_with(
+            "Spoken Artist with Spoken Title on J-95!", 42, 1, provider="microsoft", voice="onyx",
+        )
+        self.track.title_pronunciation = ""
+        self.track.artist_pronunciation = ""
+        regenerate_single_audio.run(42, 1)
+        self.generate_audio.assert_called_with("Artist with Title on J-95!", 42, 1, provider="openai", voice="nova")
 
     def test_year_announcement_rejects_track_without_year(self):
         self.track.yearid = None
@@ -1838,7 +2028,7 @@ class SingleAnnouncementAudioTests(SimpleTestCase):
         get_artist.return_value = artist
         tracks.filter.return_value = SimpleNamespace(
             select_related=lambda *args: [
-                SimpleNamespace(pk=42, display_name="London Is Behind Me", yearid=None),
+                TrackStub(pk=42, display_name="London Is Behind Me", yearid=None),
             ],
         )
         result = regenerate_artist_audio.run(7)
@@ -1855,7 +2045,7 @@ class SingleAnnouncementAudioTests(SimpleTestCase):
     def test_artist_male_generation_and_missing_year(self, update, get_artist, tracks, generate):
         get_artist.return_value = SimpleNamespace(display_name="Artist")
         tracks.filter.return_value.select_related.return_value = [
-            SimpleNamespace(pk=42, display_name="Title", yearid=None),
+            TrackStub(pk=42, display_name="Title", yearid=None),
         ]
         result = regenerate_artist_audio.run(
             7, variants=[5, 7, 8], provider="microsoft", voice="andrew_dragon_hd",
@@ -1872,7 +2062,7 @@ class SingleAnnouncementAudioTests(SimpleTestCase):
     def test_artist_third_shift_generation_and_missing_year(self, update, get_artist, tracks, generate):
         get_artist.return_value = SimpleNamespace(display_name="Artist")
         tracks.filter.return_value.select_related.return_value = [
-            SimpleNamespace(pk=42, display_name="Title", yearid=None),
+            TrackStub(pk=42, display_name="Title", yearid=None),
         ]
         result = regenerate_artist_audio.run(
             7, variants=[9, 10, 11, 12], provider="microsoft", voice="davis_dragon_hd",
@@ -1887,7 +2077,7 @@ class SingleAnnouncementAudioTests(SimpleTestCase):
     def test_artist_eighties_generation_skips_missing_year(self, update, get_artist, tracks, generate):
         get_artist.return_value = SimpleNamespace(display_name="Artist")
         tracks.filter.return_value.select_related.return_value = [
-            SimpleNamespace(pk=42, display_name="Title", yearid=None),
+            TrackStub(pk=42, display_name="Title", yearid=None),
         ]
         result = regenerate_artist_audio.run(
             7, variants=[13, 14, 15, 16], provider="microsoft", voice="emma_dragon_hd",
