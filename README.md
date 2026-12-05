@@ -13,7 +13,8 @@ announcement audio and setting the text shown by the RDS encoder.
   names, and play available announcement files. **Play song** beside a title
   streams its MP3 from the mounted music library for identification, with
   pause and seeking controls. The same control is available in artist track
-  listings; no music is loaded until you press Play song.
+  listings; no music is loaded until you press Play song. Sunday-category tracks
+  do not show the song player because their files are stored in varied folders.
 - **Artists** (`/artists`): browse and filter artists, edit display names, and
   generate missing announcement files or regenerate all selected files for an
   artist. Regenerating overwrites existing selected recordings; missing-only
@@ -42,6 +43,10 @@ announcement audio and setting the text shown by the RDS encoder.
   This is read-only: it does not insert catalog records or remove files.
 - **Utilities > News and weather**: listen to the latest FSN bulletin and world
   news files and the three morning and three evening weather recordings.
+- **Utilities > Time and Temperature**: show the viewing device's local clock
+  and temperature from the weather share in large text.
+- **Utilities > Scan music library**: configure folders and run an on-demand
+  scan to add tracks and update their filenames and categories.
 
 Announcement text variants are:
 
@@ -145,6 +150,36 @@ voice previews and future announcement generation, not RDS, catalog names, or
 existing recordings. Save the changes and regenerate the desired announcements
 to hear them. Voice pronunciation can still vary by provider and voice.
 
+## On-demand music scan
+
+Apply migration 0014 before deploying the web app and Celery worker. Utilities >
+Scan music library stores the folder list in the database; save changes before
+starting a scan. The initial paths use the requested clockwheel, Day only, Night
+only, and individual 80s folders. Directory names are case-sensitive; confirm
+their spelling against the mounted share. Paths must be absolute, within
+`MUSIC_LIBRARY_ROOT`, and accessible to the Celery worker. The form accepts
+both literal spaces and shell-escaped spaces. Sunday paths are rejected.
+
+The worker scans only the immediate contents of each folder, accepts MP3 and
+WAV files case-insensitively, and does not modify files. It expects
+`Title - Artist - Year` in regular folders and `Artist - Title` under an 80s
+folder, with the category taken from the scanned folder's name. Original
+artist and track names are matched case-insensitively, ignoring surrounding
+whitespace, a leading `The` in the artist, and a trailing `(mono)` in the title.
+Display names and pronunciation overrides are not used for matching or changed.
+Multiple catalog matches after normalization are reported rather than merged.
+
+If a song is present in regular and 80s folders, its 80s files are ignored.
+Other multiple file matches and ambiguous catalog entries are reported and
+left unchanged. Unique matches update the category and filename, fill a
+missing year, or create missing catalog records. Before a category change,
+old playback rows without snapshots retain the previous category marked
+**inferred**, as with the playback importer. All folders are checked before
+any updates. Later database or worker failures can leave earlier updates
+committed; review the reported errors and rerun after fixing them. Only one
+scan can run at a time on PostgreSQL. The scan does not delete tracks or
+remove files.
+
 ## News and weather audio
 
 Make `/mnt/news` and `/mnt/weather` available read-only to the web application
@@ -156,6 +191,11 @@ MP3 files in each weather root's `morning` and `evening` folders are served.
 The page shows file modification times and missing files; refresh it to update
 that information. Each Listen request opens the current file, and seeking is
 supported. On startup the page is available even when mounts are missing.
+Time and Temperature reads `zara_weather.htm` from the same weather root.
+The clock uses the viewing device's system clock and local time zone, updating
+every second. The Fahrenheit temperature is refreshed every 30 seconds; an
+unreadable or invalid file displays an unavailable message rather than an old
+reading. Ensure the process generating the weather file keeps it current.
 
 ## 80s category overlap report
 

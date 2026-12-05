@@ -5,15 +5,38 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from django.db.models import Q
+from django.db import connection
+from django.conf import settings
 
 from .models import Artist, Track, Category
 from .audio import (
     EIGHTIES_SHOW_PROVIDER, EIGHTIES_SHOW_VOICE, regenerate_audio, announcement_path,
     spoken_names, synthesize_audio, validate_speech_options,
 )
+from .music_scan import run_music_scan
 
 
 logger = logging.getLogger(__name__)
+
+
+@shared_task(bind=True)
+def scan_music_catalog(self, paths):
+    locked = False
+    try:
+        if connection.vendor == "postgresql":
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_try_advisory_lock(95002)")
+                locked = cursor.fetchone()[0]
+            if not locked:
+                raise RuntimeError("Another music scan is already running.")
+        return run_music_scan(
+            settings.MUSIC_LIBRARY_ROOT, paths,
+            progress=lambda state: self.update_state(state="PROGRESS", meta=state),
+        )
+    finally:
+        if locked:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_unlock(95002)")
 
 
 def announcement_texts(artist, title, year):

@@ -156,3 +156,11 @@ class UtilitySettings(models.Model):
 
     class Meta:
         db_table = "utility_settings"
+
+
+class MusicScanSettings(models.Model):
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
+    paths = models.TextField()
+
+    class Meta:
+        db_table = "music_scan_settings"

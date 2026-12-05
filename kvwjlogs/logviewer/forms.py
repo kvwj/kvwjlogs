@@ -7,6 +7,20 @@ from .audio import (
     ANNOUNCEMENT_SHIFT_CHOICES, EIGHTIES_SHOW_PROVIDER, EIGHTIES_SHOW_VOICE,
     SPEECH_PROVIDERS, SPEECH_VOICES, SPEECH_VOICE_GENDERS,
 )
+from .music_scan import parse_scan_paths
+
+
+class MusicScanForm(forms.Form):
+    paths = forms.CharField(
+        label="Scan folders", widget=forms.Textarea(attrs={"class": "form-control", "rows": 18}),
+        help_text="One absolute folder path per line, inside the music library. Scanning is not recursive.",
+    )
+
+    def clean_paths(self):
+        try:
+            return "\n".join(parse_scan_paths(self.cleaned_data["paths"]))
+        except ValueError as error:
+            raise ValidationError(str(error)) from error
 
 class TrackDisplayForm(forms.ModelForm):
     track_name = forms.CharField(disabled=True)  # read-only

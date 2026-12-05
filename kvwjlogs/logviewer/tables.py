@@ -174,6 +174,9 @@ class TracksTable(tables.Table):
             query = urlencode({"next": self.request.get_full_path()})
             url = f"{url}?{query}"
 
+        category = record.categoryid.category if record.categoryid_id else ""
+        if (category or "").strip().casefold() == "sunday":
+            return format_html('<a href="{}">{}</a>', url, record.display_name or "-")
         if not record.filename:
             return format_html('<a href="{}">{}</a> <small>No song filename</small>', url, record.display_name or "-")
         return format_html(

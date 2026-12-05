@@ -1,7 +1,8 @@
 # urls.py
 from django.urls import path
-from .views import category_audio, voice_preview, random_preview_track, track_announcement_status, utility_settings, music_overlap_report, track_audio, reports_audio_page, reports_audio_file
+from .views import category_audio, voice_preview, random_preview_track, track_announcement_status, utility_settings, music_overlap_report, track_audio, reports_audio_page, reports_audio_file, music_scan_page
 from .views import track_and_artist_edit, artist_edit, FilteredPlaybackListView, FilteredTrackListView, FilteredArtistListView, FilteredLogListView, regenerate_artist_audio_start, regenerate_artist_audio_status, start_single_audio, audio_task_status, rds_override, rds_display_status
+from .views import time_temperature_page, current_temperature
 
 urlpatterns = [
     path("", FilteredPlaybackListView.as_view(), name="playback-list"),
@@ -14,8 +15,12 @@ urlpatterns = [
     path("utilities/rds-override/", rds_override, name="rds-override"),
     path("utilities/settings/", utility_settings, name="utility-settings"),
     path("utilities/music-overlap/", music_overlap_report, name="music-overlap-report"),
+    path("utilities/music-scan/", music_scan_page, name="music-scan"),
+    path("utilities/music-scan/<uuid:task_id>/", music_scan_page, name="music-scan-progress"),
     path("utilities/news-weather/", reports_audio_page, name="reports-audio"),
     path("utilities/news-weather/<slug:key>/audio/", reports_audio_file, name="reports-audio-file"),
+    path("utilities/time-temperature/", time_temperature_page, name="time-temperature"),
+    path("utilities/time-temperature/current/", current_temperature, name="current-temperature"),
     path("utilities/category-audio/", category_audio, name="category-audio"),
     path("utilities/category-audio/preview/", voice_preview, name="voice-preview"),
     path("utilities/category-audio/preview-track/", random_preview_track, name="random-preview-track"),

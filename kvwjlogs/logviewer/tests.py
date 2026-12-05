@@ -17,9 +17,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, call
 from kombu.exceptions import OperationalError
 
-from .models import RdsDisplayState, UtilitySettings
+from .models import RdsDisplayState, UtilitySettings, MusicScanSettings
 from .music_overlap import MUSIC_LIBRARY_FOLDERS, find_track_audio, scan_music_overlap
-from .tasks import generate_category_audio, regenerate_single_audio, regenerate_artist_audio
+from .music_scan import collect_scan_files, parse_scan_paths, run_music_scan
+from .tasks import generate_category_audio, regenerate_single_audio, regenerate_artist_audio, scan_music_catalog
 from .forms import ArtistAudioForm, CategoryAudioForm
 from .views import category_audio
 from django.test import RequestFactory
@@ -343,6 +344,122 @@ class ReportsAudioTests(SimpleTestCase):
         self.assertIn("permissions", response.json()["error"])
 
 
+class TimeTemperatureTests(SimpleTestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.path = self.root / "zara_weather.htm"
+        settings = self.settings(WEATHER_REPORT_ROOT=str(self.root))
+        settings.enable()
+        self.addCleanup(settings.disable)
+        self.url = reverse("current-temperature")
+
+    def test_page_contains_clock_and_weather_endpoint(self):
+        response = self.client.get(reverse("time-temperature"))
+        self.assertContains(response, "Time and Temperature")
+        self.assertContains(response, 'id="clock"')
+        self.assertContains(response, 'id="temperature"')
+        self.assertContains(response, self.url)
+        self.assertContains(response, reverse("time-temperature"))
+
+    def test_current_temperature_reads_latest_value_from_weather_file(self):
+        for value in ("33", "-12", "35.5"):
+            self.path.write_text(
+                f"<HTML>\nTemperature: {value}<BR />\nHumidity: 91<BR />\n"
+                "<BR />\n12/05/2026 07:25:02\n</HTML>\n", encoding="utf-8",
+            )
+            response = self.client.get(self.url)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {"temperature": value})
+            self.assertIn("no-store", response["Cache-Control"])
+
+    def test_invalid_missing_and_unreadable_file_report_unavailable(self):
+        for contents in (None, b"<HTML>Humidity: 91</HTML>", b"Temperature: <b>bad</b>",
+                         b"Temperature: 33<BR>Temperature: 44", b"\xff",
+                         b"x" * 65537):
+            with self.subTest(contents=contents and contents[:30]):
+                if contents is not None:
+                    self.path.write_bytes(contents)
+                with self.assertLogs("logviewer.views", level="ERROR"):
+                    response = self.client.get(self.url)
+                self.assertEqual(response.status_code, 503)
+                self.assertIn("Temperature unavailable", response.json()["error"])
+        with patch("logviewer.views.report_audio_path", side_effect=PermissionError), self.assertLogs(
+            "logviewer.views", level="ERROR",
+        ):
+            self.assertEqual(self.client.get(self.url).status_code, 503)
+
+
+class MusicScanFileTests(SimpleTestCase):
+    def test_conflicts_ignore_eighties_and_report_multiple_regular_copies(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            day, night = root / "Day", root / "Night"
+            eighties = root / "That 80s Show" / "SAFETY"
+            for path in (day, night, eighties):
+                path.mkdir(parents=True)
+            for path in (day / "Title - Artist - 1985.mp3", night / "Title - Artist - 1985.WAV",
+                         eighties / "Artist - Title.mp3", night / "not a song.wav"):
+                path.write_bytes(b"audio")
+            songs, errors, ignored = collect_scan_files(root, [str(day), str(night), str(eighties)])
+            self.assertEqual(songs, [])
+            self.assertEqual(ignored, 1)
+            self.assertEqual(len(errors), 2)
+            self.assertTrue(any("Multiple files" in error for error in errors))
+            self.assertTrue(any("Unrecognized filename" in error for error in errors))
+
+    def test_paths_accept_shell_escaped_spaces_and_reject_sunday(self):
+        self.assertEqual(parse_scan_paths("/mnt/songs/Day\\ only\n"), ["/mnt/songs/Day only"])
+        for value in ("", "relative/path", "/mnt/songs/../elsewhere", "/mnt/songs/Sunday hymns"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_scan_paths(value)
+
+    def test_scan_folders_and_symlinks_must_stay_inside_root(self):
+        with TemporaryDirectory() as folder, TemporaryDirectory() as outside:
+            root = Path(folder)
+            link = root / "linked"
+            link.symlink_to(outside, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "inside the music library"):
+                collect_scan_files(root, [str(link)])
+            directory = root / "Night"
+            directory.mkdir()
+            (directory / "Title - Artist - 1985.mp3").symlink_to(Path(outside) / "song.mp3")
+            songs, errors, _ = collect_scan_files(root, [str(directory)])
+            self.assertEqual(songs, [])
+            self.assertIn("Not a regular file", errors[0])
+
+
+class MusicScanViewTests(TestCase):
+    def test_settings_save_paths_and_scan_queues_saved_paths(self):
+        url = reverse("music-scan")
+        page = self.client.get(url)
+        self.assertContains(page, "/mnt/songs/pls/Day only")
+        response = self.client.post(url, {
+            "action": "save", "paths": "/mnt/songs/Day\\ only\n/mnt/songs/Night",
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(MusicScanSettings.objects.get(pk=1).paths, "/mnt/songs/Day only\n/mnt/songs/Night")
+        with patch("logviewer.views.scan_music_catalog.delay") as scan:
+            scan.return_value.id = "3b613904-c385-40da-a389-162bd3d18bb3"
+            response = self.client.post(url, {"action": "scan"})
+        scan.assert_called_once_with(["/mnt/songs/Day only", "/mnt/songs/Night"])
+        self.assertRedirects(response, reverse("music-scan-progress", args=[scan.return_value.id]))
+
+    def test_invalid_folders_and_broker_failure_are_visible(self):
+        url = reverse("music-scan")
+        response = self.client.post(url, {"action": "save", "paths": "/mnt/songs/Sunday"})
+        self.assertContains(response, "Sunday folders cannot be scanned")
+        with patch("logviewer.views.scan_music_catalog.delay", side_effect=OperationalError("offline")), self.assertLogs(
+            "logviewer.views", level="ERROR",
+        ):
+            response = self.client.post(url, {"action": "scan"})
+        self.assertContains(response, "Could not start the scan", status_code=503)
+        MusicScanSettings.objects.filter(pk=1).update(paths="")
+        response = self.client.post(url, {"action": "scan"})
+        self.assertContains(response, "Add at least one scan folder.", status_code=400)
+
+
 class TrackAudioTests(SimpleTestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -442,6 +559,23 @@ class TrackAudioTests(SimpleTestCase):
         self.assertNotIn("Play song", markup)
         self.assertIn("No song filename", markup)
 
+    def test_sunday_tracks_keep_link_but_not_song_player(self):
+        table = TracksTable([self.track])
+        for category in ("Sunday", " SUNDAY "):
+            for filename in ("Sunday.mp3", None):
+                with self.subTest(category=category, filename=filename):
+                    self.track.categoryid.category = category
+                    self.track.filename = filename
+                    markup = table.render_track_name(self.track)
+                    self.assertIn(reverse("track-artist-edit", args=[42]), markup)
+                    self.assertIn("Title</a>", markup)
+                    self.assertNotIn("Play song", markup)
+                    self.assertNotIn("No song filename", markup)
+                    self.assertEqual(table.value_track_name(self.track), "Title")
+        self.track.categoryid = None
+        self.track.filename = "Artist - Title.mp3"
+        self.assertIn("Play song", table.render_track_name(self.track))
+
 
 class PlaybackCategoryTests(SimpleTestCase):
     def test_playback_table_uses_snapshot_and_marks_inferred_history(self):
@@ -500,6 +634,14 @@ class PlaybackCategoryQueryTests(TransactionTestCase):
         finally:
             super().tearDownClass()
 
+    def setUp(self):
+        from .models import Year
+        Playback.objects.all().delete()
+        Track.objects.all().delete()
+        Artist.objects.all().delete()
+        Category.objects.all().delete()
+        Year.objects.all().delete()
+
     def test_view_and_filter_keep_event_category_when_track_moves(self):
         from .models import PlaybackCategory
         from .views import FilteredPlaybackListView
@@ -543,6 +685,101 @@ class PlaybackCategoryQueryTests(TransactionTestCase):
         self.assertEqual((track.title_pronunciation, track.artist_pronunciation), ("Spoken Title", "Greg Kin"))
         self.assertEqual((track.display_name, artist.display_name), ("Display Title", "Greg Kihn"))
         self.assertIsNone(other.artist_pronunciation)
+
+    def test_scan_updates_moved_track_and_preserves_playback_history(self):
+        from .models import PlaybackCategory
+
+        old = Category.objects.create(category="Old")
+        artist = Artist.objects.create(artist_name="Artist")
+        track = Track.objects.create(track_name="Title", track_display_name="Display",
+                                     artistid=artist, categoryid=old, filename=None,
+                                     title_pronunciation="Spoken")
+        playback = Playback.objects.create(trackid=track, date="2026-11-01", timestamp="01:00:00")
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            regular = root / "Night only"
+            eighties = root / "That 80s Show" / "80s CHR"
+            regular.mkdir()
+            eighties.mkdir(parents=True)
+            (regular / "Title - Artist - 1985.wav").write_bytes(b"wav")
+            (eighties / "Artist - Title.mp3").write_bytes(b"mp3")
+            (regular / "New - Other - 1979.mp3").write_bytes(b"mp3")
+            nested = regular / "nested"
+            nested.mkdir()
+            (nested / "Nested - Other - 1979.mp3").write_bytes(b"mp3")
+            result = run_music_scan(root, [str(regular), str(eighties)])
+            self.assertEqual((result["created"], result["updated"], result["ignored_80s"]), (1, 1, 1))
+            self.assertEqual(result["errors"], [])
+            repeat = run_music_scan(root, [str(regular), str(eighties)])
+            self.assertEqual((repeat["created"], repeat["updated"], repeat["unchanged"]), (0, 0, 2))
+            with self.settings(MUSIC_LIBRARY_ROOT=str(root)), patch.object(scan_music_catalog, "update_state"):
+                queued = scan_music_catalog.run([str(regular), str(eighties)])
+            self.assertEqual((queued["created"], queued["updated"], queued["unchanged"]), (0, 0, 2))
+        track.refresh_from_db()
+        self.assertEqual((track.categoryid.category, track.filename, track.display_name, track.title_pronunciation),
+                         ("Night only", "Title - Artist - 1985.wav", "Display", "Spoken"))
+        snapshot = PlaybackCategory.objects.get(playback=playback)
+        self.assertEqual((snapshot.category, snapshot.inferred), ("Old", True))
+        self.assertEqual(Track.objects.count(), 2)
+
+    def test_unavailable_directory_fails_before_catalog_changes(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            regular = root / "Night"
+            regular.mkdir()
+            (regular / "Title - Artist - 1985.mp3").write_bytes(b"audio")
+            with self.assertRaises(FileNotFoundError):
+                run_music_scan(root, [str(regular), str(root / "missing")])
+        self.assertEqual(Track.objects.count(), 0)
+        self.assertEqual(Artist.objects.count(), 0)
+
+    def test_ambiguous_track_is_reported_without_catalog_changes(self):
+        category = Category.objects.create(category="Old")
+        artist = Artist.objects.create(artist_name="Artist")
+        Track.objects.create(track_name="Title", artistid=artist, categoryid=category)
+        Track.objects.create(track_name=" title ", artistid=artist, categoryid=category)
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            regular = root / "Night"
+            regular.mkdir()
+            (regular / "Title - Artist - 1985.mp3").write_bytes(b"audio")
+            result = run_music_scan(root, [str(regular)])
+        self.assertIn("Multiple tracks", result["errors"][0])
+        self.assertEqual(result["updated"], 0)
+        self.assertFalse(Category.objects.filter(category="Night").exists())
+
+    def test_normalized_names_ignore_eighties_copy_and_reuse_existing_track(self):
+        category = Category.objects.create(category="Old")
+        artist = Artist.objects.create(artist_name="The Cars")
+        track = Track.objects.create(track_name="Title", artistid=artist, categoryid=category)
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            regular, eighties = root / "Night", root / "80s NW"
+            regular.mkdir()
+            eighties.mkdir()
+            (regular / "Title (mono) - Cars - 1985.wav").write_bytes(b"wav")
+            (eighties / "The Cars - Title.mp3").write_bytes(b"mp3")
+            result = run_music_scan(root, [str(regular), str(eighties)])
+        self.assertEqual((result["updated"], result["created"], result["ignored_80s"]), (1, 0, 1))
+        self.assertEqual(result["errors"], [])
+        track.refresh_from_db()
+        self.assertEqual((track.track_name, track.filename, track.categoryid.category),
+                         ("Title", "Title (mono) - Cars - 1985.wav", "Night"))
+        self.assertEqual(Artist.objects.count(), 1)
+
+    def test_normalization_conflicts_do_not_choose_a_catalog_artist(self):
+        Artist.objects.create(artist_name="Cars")
+        Artist.objects.create(artist_name="The Cars")
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            regular = root / "Night"
+            regular.mkdir()
+            (regular / "Title - Cars - 1985.mp3").write_bytes(b"audio")
+            with self.assertLogs("logviewer.music_scan", level="WARNING"):
+                result = run_music_scan(root, [str(regular)])
+        self.assertIn("Multiple artists", result["errors"][0])
+        self.assertEqual(Track.objects.count(), 0)
+        self.assertEqual(Category.objects.count(), 0)
 
 
 class RdsOverrideTests(TestCase):

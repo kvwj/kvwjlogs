@@ -1,0 +1,47 @@
+{% extends "logviewer/base.html" %}
+
+{% block title %}Time and Temperature{% endblock %}
+
+{% block content %}
+<style>
+    .time-temperature { text-align: center; padding: 2rem 0; }
+    .time-temperature-value { font-size: clamp(4rem, 15vw, 12rem); font-weight: 700; line-height: 1.15; }
+</style>
+<div class="time-temperature">
+    <h1>Time and Temperature</h1>
+    <div class="time-temperature-value"><time id="clock">--:--:--</time></div>
+    <div class="time-temperature-value" id="temperature" aria-label="Temperature">--°F</div>
+    <p id="weather-status" role="status">Loading temperature...</p>
+    <noscript>JavaScript is required to update the clock and temperature.</noscript>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    const clock = document.getElementById("clock");
+    const temperature = document.getElementById("temperature");
+    const weatherStatus = document.getElementById("weather-status");
+    function updateClock() {
+        const now = new Date();
+        clock.dateTime = now.toISOString();
+        clock.textContent = now.toLocaleTimeString();
+    }
+    async function updateTemperature() {
+        try {
+            const response = await fetch("{% url 'current-temperature' %}", {cache: "no-store"});
+            if (!response.ok) throw new Error("Temperature unavailable. Check the weather file and mount.");
+            const data = await response.json();
+            temperature.textContent = data.temperature + "°F";
+            weatherStatus.textContent = "";
+        } catch (error) {
+            temperature.textContent = "--°F";
+            weatherStatus.textContent = "Temperature unavailable. Retrying shortly.";
+        } finally {
+            setTimeout(updateTemperature, 30000);
+        }
+    }
+    updateClock();
+    setInterval(updateClock, 1000);
+    updateTemperature();
+</script>
+{% endblock %}

@@ -10,6 +10,7 @@ from django.http import FileResponse, HttpResponse, JsonResponse, StreamingHttpR
 
 from datetime import datetime, timedelta
 import csv
+from html.parser import HTMLParser
 import logging
 import os
 from pathlib import Path
@@ -22,11 +23,11 @@ from django.urls import reverse
 from django.db import IntegrityError
 
 from .models import (
-    Playback, Track, Artist, Log, RdsDisplayState, AnnouncementVoice, UtilitySettings,
+    Playback, Track, Artist, Log, RdsDisplayState, AnnouncementVoice, UtilitySettings, MusicScanSettings,
 )
 from .forms import (
     TrackDisplayForm, ArtistDisplayForm, RdsOverrideForm, CategoryAudioForm,
-    SpeechSelectionForm, ArtistAudioForm, AnnouncementShiftForm,
+    SpeechSelectionForm, ArtistAudioForm, AnnouncementShiftForm, MusicScanForm,
 )
 from .tables import PlaybackTable, TracksTable, ArtistsTable, LogTable
 from .audio import (
@@ -36,10 +37,11 @@ from .audio import (
 )
 from .tasks import (
     regenerate_artist_audio, regenerate_single_audio, generate_category_audio,
-    generate_voice_preview, preview_tracks,
+    generate_voice_preview, preview_tracks, scan_music_catalog,
 )
 from .filters import ArtistFilter, TrackFilter, PlaybackFilter
 from .music_overlap import MUSIC_LIBRARY_FOLDERS, find_track_audio, scan_music_overlap
+from .music_scan import DEFAULT_SCAN_PATHS, parse_scan_paths
 from django.conf import settings as django_settings
 
 import django_filters
@@ -175,6 +177,52 @@ def report_audio_path(root, relative):
     return path
 
 
+class WeatherTextParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "br":
+            self.parts.append("\n")
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+
+
+@require_GET
+@never_cache
+def time_temperature_page(request):
+    return render(request, "logviewer/time_temperature.html")
+
+
+@require_GET
+@never_cache
+def current_temperature(request):
+    try:
+        path = report_audio_path(django_settings.WEATHER_REPORT_ROOT, "zara_weather.htm")
+        with path.open("rb") as weather:
+            data = weather.read(65537)
+        if len(data) > 65536:
+            raise ValueError("Weather file is too large.")
+        parser = WeatherTextParser()
+        parser.feed(data.decode("utf-8-sig"))
+        parser.close()
+        matches = re.findall(
+            r"(?im)^[ \t]*Temperature:[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*$",
+            "".join(parser.parts),
+        )
+        if len(matches) != 1:
+            raise ValueError("Weather file must contain one valid temperature.")
+    except (OSError, UnicodeError, ValueError):
+        logging.getLogger(__name__).exception("Could not read the current weather temperature.")
+        return JsonResponse({"error": "Temperature unavailable. Check the weather file and mount."}, status=503)
+    return JsonResponse({"temperature": matches[0]})
+
+
 @require_GET
 @never_cache
 def reports_audio_page(request):
@@ -256,6 +304,44 @@ def music_overlap_report(request):
     return render(request, "logviewer/music_overlap_report.html", {
         "report": report, "error": error, "root": django_settings.MUSIC_LIBRARY_ROOT,
         "music_folders": MUSIC_LIBRARY_FOLDERS,
+    }, status=status)
+
+
+@require_http_methods(["GET", "POST"])
+@never_cache
+def music_scan_page(request, task_id=None):
+    settings, _ = MusicScanSettings.objects.get_or_create(pk=1, defaults={"paths": DEFAULT_SCAN_PATHS})
+    form = MusicScanForm(initial={"paths": settings.paths})
+    status = 200
+    if request.method == "POST":
+        action = request.POST.get("action")
+        if action == "save":
+            form = MusicScanForm(request.POST)
+            if form.is_valid():
+                settings.paths = form.cleaned_data["paths"]
+                settings.save(update_fields=["paths"])
+                return redirect(reverse("music-scan") + "?saved=1")
+        elif action == "scan":
+            try:
+                paths = parse_scan_paths(settings.paths)
+                task = scan_music_catalog.delay(paths)
+            except ValueError as error:
+                form = MusicScanForm({"paths": settings.paths})
+                form.is_valid()
+                form.add_error("paths", str(error))
+                status = 400
+            except KombuError:
+                logging.getLogger(__name__).exception("Could not queue music scan.")
+                form = MusicScanForm({"paths": settings.paths})
+                form.is_valid()
+                form.add_error(None, "Could not start the scan. Check the Celery broker.")
+                status = 503
+            else:
+                return redirect("music-scan-progress", task_id=task.id)
+        else:
+            return HttpResponse("Invalid scan action.", status=400)
+    return render(request, "logviewer/music_scan.html", {
+        "form": form, "task_id": task_id, "saved": request.GET.get("saved") == "1",
     }, status=status)
 
 
