@@ -21,11 +21,17 @@
     const clock = document.getElementById("clock");
     const temperature = document.getElementById("temperature");
     const weatherStatus = document.getElementById("weather-status");
+    let clockTimer;
     function updateClock() {
+        clearTimeout(clockTimer);
         const now = new Date();
         clock.dateTime = now.toISOString();
         clock.textContent = now.toLocaleTimeString();
+        clockTimer = setTimeout(updateClock, 1000 - Date.now() % 1000);
     }
+    document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) updateClock();
+    });
     async function updateTemperature() {
         try {
             const response = await fetch("{% url 'current-temperature' %}", {cache: "no-store"});
@@ -41,7 +47,6 @@
         }
     }
     updateClock();
-    setInterval(updateClock, 1000);
     updateTemperature();
 </script>
 {% endblock %}

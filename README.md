@@ -193,7 +193,8 @@ that information. Each Listen request opens the current file, and seeking is
 supported. On startup the page is available even when mounts are missing.
 Time and Temperature reads `zara_weather.htm` from the same weather root.
 The clock uses the viewing device's system clock and local time zone, updating
-every second. The Fahrenheit temperature is refreshed every 30 seconds; an
+at each second boundary. Browser timer delays can briefly affect the display,
+especially in background tabs. The Fahrenheit temperature is refreshed every 30 seconds; an
 unreadable or invalid file displays an unavailable message rather than an old
 reading. Ensure the process generating the weather file keeps it current.
 
